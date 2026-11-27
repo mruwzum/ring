@@ -1,5 +1,11 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BehaviorSubject } from 'rxjs'
@@ -271,5 +277,27 @@ describe('RingPlatform', () => {
     expect(
       (getLocations.mock.contexts[1] as RingApi).restClient.refreshToken,
     ).toBe('rotated-token')
+  })
+
+  it('with refreshTokenFile: loads the token from the file and rotates it there, never in config.json', async () => {
+    const tokenPath = join(storagePath, '.ring-token')
+    writeFileSync(tokenPath, 'file-token\n')
+    const platform = createPlatform({
+      refreshToken: undefined,
+      refreshTokenFile: tokenPath,
+    })
+    await platform.connectToApi()
+    const api = getLocations.mock.contexts[0] as RingApi
+    expect(api.restClient.refreshToken).toBe('file-token')
+
+    api.restClient.onRefreshTokenUpdated.next({
+      oldRefreshToken: 'file-token',
+      newRefreshToken: 'rotated-file-token',
+    })
+    expect(readFileSync(tokenPath, 'utf8').trim()).toBe('rotated-file-token')
+    expect(statSync(tokenPath).mode & 0o777).toBe(0o600)
+    expect(readFileSync(configPath, 'utf8')).toBe(
+      '{"refreshToken":"old-token"}',
+    )
   })
 })

@@ -30,7 +30,9 @@ import {
   controlCenterDisplayName,
   debug,
   getSystemId,
+  readRefreshTokenFile,
   updateHomebridgeConfig,
+  writeRefreshTokenFile,
 } from './config.ts'
 import { Beam } from './beam.ts'
 import { MultiLevelSwitch } from './multi-level-switch.ts'
@@ -184,6 +186,12 @@ export class RingPlatform implements DynamicPlatformPlugin {
     config.cameraStatusPollingSeconds = config.cameraStatusPollingSeconds ?? 20
     config.locationModePollingSeconds = config.locationModePollingSeconds ?? 20
 
+    // refreshTokenFile keeps the token out of config.json: loaded here, and
+    // rewritten there on every rotation (see connectToApi)
+    if (!config.refreshToken && config.refreshTokenFile) {
+      config.refreshToken = readRefreshTokenFile(config.refreshTokenFile) ?? ''
+    }
+
     this.api.on('didFinishLaunching', () => {
       this.log.debug('didFinishLaunching')
       if (config.refreshToken) {
@@ -253,6 +261,11 @@ export class RingPlatform implements DynamicPlatformPlugin {
         // the next attempt's RingApi is built from this object: it must start
         // from the rotated token, not from the one Ring has just replaced
         config.refreshToken = newRefreshToken
+
+        if (config.refreshTokenFile) {
+          writeRefreshTokenFile(config.refreshTokenFile, newRefreshToken)
+          return
+        }
 
         updateHomebridgeConfig(this.api, (configContents) => {
           return configContents.replace(oldRefreshToken, newRefreshToken)

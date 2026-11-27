@@ -16,6 +16,12 @@
         "description": "Click \"Generate New Refresh Token\" above to change accounts or if your refresh token has expired",
         "placeholder": "Refresh Token"
       },
+      "refreshTokenFile": {
+        "title": "Refresh Token File",
+        "type": "string",
+        "description": "Optional. Path of a file (mode 600) that holds the refresh token instead of config.json. Used when Refresh Token is empty; Ring rotations are written back to it.",
+        "placeholder": "/var/lib/homebridge/.ring-refresh-token"
+      },
       "alarmOnEntryDelay": {
         "title": "Alarm on Entry Delay",
         "type": "boolean",
@@ -200,9 +206,7 @@
         "type": "string"
       }
     },
-    "required": [
-      "refreshToken"
-    ]
+    "required": []
   },
   "layout": [
     {

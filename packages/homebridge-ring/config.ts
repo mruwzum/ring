@@ -1,5 +1,5 @@
 import type { AlarmMode, RingApiOptions } from 'ring-client-api'
-import { readFileSync, writeFileSync } from 'fs'
+import { chmodSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import type { API } from 'homebridge'
 import { createHash, randomBytes } from 'crypto'
 import { join } from 'path'
@@ -8,6 +8,9 @@ const systemIdFileName = '.ring.json'
 export const controlCenterDisplayName = 'homebridge-ring'
 
 export interface RingPlatformConfig extends RingApiOptions {
+  /** File that holds the refresh token instead of config.json. Read at start when
+   * `refreshToken` is not set, and rewritten (mode 600) every time Ring rotates it. */
+  refreshTokenFile?: string
   alarmOnEntryDelay?: boolean
   beamDurationSeconds?: number
   ffmpegPath?: string
@@ -61,6 +64,23 @@ export function updateHomebridgeConfig(
   }
 
   return false
+}
+
+export function readRefreshTokenFile(path: string) {
+  try {
+    return readFileSync(path, 'utf8').trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+// Atomic (temp file + rename) and 600 from creation: a crash mid-write must not
+// leave a half token, and the token is never readable by other users.
+export function writeRefreshTokenFile(path: string, token: string) {
+  const tmpPath = `${path}.tmp`
+  writeFileSync(tmpPath, token + '\n', { mode: 0o600 })
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, path)
 }
 
 function createSystemId() {
