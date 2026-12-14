@@ -237,6 +237,14 @@ pipeline {
                     RCA_VERSION=$(node -p "require('$WORKSPACE/packages/ring-client-api/package.json').version")
                     npm pkg set "dependencies.ring-client-api=${RCA_VERSION}"
                     test -x node_modules/ffmpeg-for-homebridge/ffmpeg
+                    # 15.x imports runtime values (CharacteristicEventTypes) from 'homebridge'.
+                    # On raspi5 the plugin is a symlink to /opt/homebridge-local/homebridge-ring,
+                    # which Node resolves to its real path, so 'homebridge' is not found walking
+                    # up from there. Link the running Homebridge in (14 Dec 2026, build #39).
+                    HB=/var/lib/homebridge/node_modules/homebridge
+                    test -f "$HB/package.json"
+                    rm -rf node_modules/homebridge
+                    ln -s "$HB" node_modules/homebridge
                     node --input-type=module -e "await import('$PKG_STAGE/plugin/lib/index.js')"
 
                     tar czf "${STAGE_TARBALL}" lib media config.schema.json package.json homebridge-ui node_modules
