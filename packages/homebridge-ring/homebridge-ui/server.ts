@@ -21,6 +21,13 @@ interface TokenRequest {
   code: string
 }
 
+function loginIdentity(storagePath?: string) {
+  return {
+    controlCenterDisplayName,
+    systemId: storagePath ? getSystemId(storagePath) : undefined,
+  }
+}
+
 class PluginUiServer extends HomebridgePluginUiServer {
   // One client per account being linked: a single shared client let two overlapping
   // logins swap it between "send code" and "token", checking the code on the wrong one.
@@ -37,13 +44,11 @@ class PluginUiServer extends HomebridgePluginUiServer {
 
   generateCode = async ({ email, password }: LoginRequest) => {
     console.log(`Logging in with email '${email}'`)
-    const storagePath = this.homebridgeStoragePath,
-      restClient = new RingRestClient({
-        email,
-        password,
-        controlCenterDisplayName,
-        systemId: storagePath ? getSystemId(storagePath) : undefined,
-      })
+    const restClient = new RingRestClient({
+      email,
+      password,
+      ...loginIdentity(this.homebridgeStoragePath),
+    })
     this.clients.set(email, restClient)
 
     try {
@@ -67,7 +72,12 @@ class PluginUiServer extends HomebridgePluginUiServer {
   generateToken = async ({ email, password, code }: TokenRequest) => {
     // use the existing restClient to avoid sending a token again
     const restClient =
-      this.clients.get(email) || new RingRestClient({ email, password })
+      this.clients.get(email) ||
+      new RingRestClient({
+        email,
+        password,
+        ...loginIdentity(this.homebridgeStoragePath),
+      })
     console.log(`Getting token for ${email}`)
 
     try {

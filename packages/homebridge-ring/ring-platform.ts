@@ -41,8 +41,16 @@ import { Outlet } from './outlet.ts'
 import { Switch } from './switch.ts'
 import { Camera } from './camera.ts'
 import { PanicButtons } from './panic-buttons.ts'
-import type { RefreshTokenAuth } from 'ring-client-api/rest-client'
-import { logError, logInfo, useLogger } from 'ring-client-api/util'
+import type {
+  RefreshTokenAuth,
+  RingRestClient,
+} from 'ring-client-api/rest-client'
+import {
+  clearTimeouts,
+  logError,
+  logInfo,
+  useLogger,
+} from 'ring-client-api/util'
 import type { BaseAccessory } from './base-accessory.ts'
 import { FloodFreezeSensor } from './flood-freeze-sensor.ts'
 import { FreezeSensor } from './freeze-sensor.ts'
@@ -69,6 +77,31 @@ const ignoreHiddenDeviceTypes: string[] = [
 
 export const platformName = 'Ring'
 export const pluginName = 'homebridge-ring'
+const initialConnectionRetryDelay = 5000,
+  maxConnectionRetryDelay = 5 * 60 * 1000
+
+function isTransientConnectionError(error: unknown) {
+  const seen = new Set<object>()
+  let current = error
+
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current)
+    const { cause, response } = current as {
+        cause?: unknown
+        response?: { status?: unknown }
+      },
+      status = response?.status
+    if (
+      typeof status === 'number' &&
+      (status === 408 || status === 429 || status >= 500)
+    ) {
+      return true
+    }
+    current = cause
+  }
+
+  return false
+}
 
 export function getAccessoryClass(
   device: RingDevice,
@@ -153,6 +186,14 @@ export class RingPlatform implements DynamicPlatformPlugin {
   private readonly homebridgeAccessories: {
     [uuid: string]: PlatformAccessory
   } = {}
+  private connectionRetryAttempt = 0
+  private connectionRetryTimeout?: ReturnType<typeof setTimeout>
+  private connectionPromise?: Promise<void>
+  private activeRingApi?: RingApi
+  private restClient?: RingRestClient
+  private isShuttingDown = false
+  private isConnected = false
+  private lastPersistedRefreshToken?: string
 
   public log
   public config
@@ -166,6 +207,13 @@ export class RingPlatform implements DynamicPlatformPlugin {
     this.log = log
     this.config = config
     this.api = api
+    // refreshTokenFile keeps the token out of config.json: loaded here, and
+    // rewritten there on every rotation (see persistRefreshTokens)
+    if (config && !config.refreshToken && config.refreshTokenFile) {
+      config.refreshToken = readRefreshTokenFile(config.refreshTokenFile) ?? ''
+    }
+    this.lastPersistedRefreshToken =
+      typeof config.refreshToken === 'string' ? config.refreshToken : undefined
 
     if (!config.disableLogs) {
       useLogger({
@@ -186,27 +234,130 @@ export class RingPlatform implements DynamicPlatformPlugin {
     config.cameraStatusPollingSeconds = config.cameraStatusPollingSeconds ?? 20
     config.locationModePollingSeconds = config.locationModePollingSeconds ?? 20
 
-    // refreshTokenFile keeps the token out of config.json: loaded here, and
-    // rewritten there on every rotation (see connectToApi)
-    if (!config.refreshToken && config.refreshTokenFile) {
-      config.refreshToken = readRefreshTokenFile(config.refreshTokenFile) ?? ''
-    }
-
     this.api.on('didFinishLaunching', () => {
       this.log.debug('didFinishLaunching')
       if (config.refreshToken) {
-        this.connectToApiWithRetry().catch((e) => {
-          this.log.error('Error connecting to API')
-          this.log.error(e)
-        })
+        this.connectToApiOnLaunch()
       } else {
         this.log.warn(
           'Plugin is not configured. Visit https://github.com/dgreif/ring/tree/main/packages/homebridge-ring#homebridge-configuration for more information.',
         )
       }
     })
+    this.api.on('shutdown', () => this.shutdown())
 
     this.homebridgeAccessories = {}
+  }
+
+  private connectToApiOnLaunch() {
+    if (
+      this.isShuttingDown ||
+      this.isConnected ||
+      this.connectionRetryTimeout ||
+      this.connectionPromise
+    ) {
+      return
+    }
+
+    this.connectToApi()
+      .then(() => {
+        if (!this.isShuttingDown) {
+          this.connectionRetryAttempt = 0
+        }
+      })
+      .catch((e) => {
+        this.log.error('Error connecting to API')
+        this.log.error(e)
+
+        if (this.isShuttingDown || !isTransientConnectionError(e)) {
+          return
+        }
+
+        const delay = Math.min(
+          initialConnectionRetryDelay * 2 ** this.connectionRetryAttempt,
+          maxConnectionRetryDelay,
+        )
+        this.connectionRetryAttempt++
+        this.log.info(
+          `Retrying connection to Ring in ${Math.round(delay / 1000)} seconds`,
+        )
+        this.connectionRetryTimeout = setTimeout(() => {
+          this.connectionRetryTimeout = undefined
+          this.connectToApiOnLaunch()
+        }, delay)
+      })
+  }
+
+  private shutdown() {
+    this.isShuttingDown = true
+    if (this.connectionRetryTimeout) {
+      clearTimeout(this.connectionRetryTimeout)
+      this.connectionRetryTimeout = undefined
+    }
+
+    const ringApi = this.activeRingApi
+    this.activeRingApi = undefined
+    if (ringApi) {
+      ringApi.disconnect()
+    } else if (this.restClient) {
+      this.restClient.close()
+      clearTimeouts()
+    }
+  }
+
+  private isConnectionActive(ringApi: RingApi) {
+    return !this.isShuttingDown && this.activeRingApi === ringApi
+  }
+
+  private persistRefreshTokens(ringApi: RingApi) {
+    ringApi.onRefreshTokenUpdated.subscribe(
+      ({ oldRefreshToken, newRefreshToken }) => {
+        if (typeof oldRefreshToken !== 'string' || !oldRefreshToken) {
+          return
+        }
+        if (typeof newRefreshToken !== 'string') {
+          this.log.error('Received an invalid refreshed Ring token')
+          return
+        }
+
+        this.config.refreshToken = newRefreshToken
+        try {
+          if (this.config.refreshTokenFile) {
+            writeRefreshTokenFile(this.config.refreshTokenFile, newRefreshToken)
+            this.lastPersistedRefreshToken = newRefreshToken
+            return
+          }
+          const refreshTokenToReplace =
+            this.lastPersistedRefreshToken ?? oldRefreshToken
+          let hasRefreshToken = false
+          const updated = updateHomebridgeConfig(this.api, (configContents) => {
+            if (configContents.includes(refreshTokenToReplace)) {
+              hasRefreshToken = true
+              return configContents.replace(
+                refreshTokenToReplace,
+                newRefreshToken,
+              )
+            }
+            hasRefreshToken = configContents.includes(newRefreshToken)
+            return configContents
+          })
+          if (updated || hasRefreshToken) {
+            this.lastPersistedRefreshToken = newRefreshToken
+          } else {
+            this.log.warn(
+              'Could not find the previous Ring refresh token in Homebridge config to replace',
+            )
+          }
+        } catch (error) {
+          this.log.error('Failed to persist the refreshed Ring token')
+          this.log.error(
+            error instanceof Error
+              ? (error.stack ?? error.message)
+              : String(error),
+          )
+        }
+      },
+    )
   }
 
   configureAccessory(accessory: PlatformAccessory) {
@@ -217,78 +368,67 @@ export class RingPlatform implements DynamicPlatformPlugin {
     this.homebridgeAccessories[accessory.UUID] = accessory
   }
 
-  // Device discovery must survive a temporary outage: cached accessories only
-  // come back to life once connectToApi succeeds. Real auth errors (bad or
-  // revoked refresh token) are not retried, so we never hammer Ring.
-  async connectToApiWithRetry() {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await this.connectToApi()
-      } catch (e: any) {
-        const status = e?.response?.status
-        if (status === 400 || status === 401 || status === 403) {
-          throw e
-        }
-        const delayMs = Math.min(5000 * 2 ** attempt, 300000)
-        this.log.error(
-          `Error connecting to API, retrying in ${Math.round(
-            delayMs / 1000,
-          )} seconds: ${e?.message ?? e}`,
-        )
-        await new Promise((resolve) => setTimeout(resolve, delayMs))
-      }
-    }
-  }
-
   async connectToApi() {
+    if (this.isShuttingDown) {
+      throw new Error('Cannot connect to Ring after Homebridge has shut down')
+    }
+    if (this.isConnected) {
+      return
+    }
+    if (this.connectionPromise) {
+      return this.connectionPromise
+    }
+
     const { api, config } = this,
-      systemId = getSystemId(api.user.storagePath()),
-      ringApi = new RingApi({
-        controlCenterDisplayName,
-        ...config,
-        systemId,
+      ringApi = new RingApi(
+        {
+          controlCenterDisplayName,
+          ...config,
+          systemId: getSystemId(api.user.storagePath()),
+        },
+        this.restClient,
+      )
+    this.activeRingApi = ringApi
+    if (!this.restClient) {
+      this.restClient = ringApi.restClient
+      this.persistRefreshTokens(ringApi)
+    }
+
+    const connectionPromise = this.configureAccessories(ringApi)
+      .then(() => {
+        if (this.isConnectionActive(ringApi)) {
+          this.isConnected = true
+        }
+      })
+      .catch((e) => {
+        if (this.activeRingApi === ringApi) {
+          this.activeRingApi = undefined
+          ringApi.disconnect({ preserveRestClient: true })
+        }
+        throw e
+      })
+      .finally(() => {
+        if (this.connectionPromise === connectionPromise) {
+          this.connectionPromise = undefined
+        }
       })
 
-    // Subscribed before the first request: Ring rotates the refresh token on
-    // every auth, so a token issued during an attempt that later fails must
-    // still reach config.json, or the next start would use a dead one.
-    ringApi.onRefreshTokenUpdated.subscribe(
-      ({ oldRefreshToken, newRefreshToken }) => {
-        if (!oldRefreshToken) {
-          return
-        }
-
-        // the next attempt's RingApi is built from this object: it must start
-        // from the rotated token, not from the one Ring has just replaced
-        config.refreshToken = newRefreshToken
-
-        if (config.refreshTokenFile) {
-          writeRefreshTokenFile(config.refreshTokenFile, newRefreshToken)
-          return
-        }
-
-        updateHomebridgeConfig(this.api, (configContents) => {
-          return configContents.replace(oldRefreshToken, newRefreshToken)
-        })
-      },
-    )
-
-    try {
-      await this.setUpAccessories(ringApi)
-    } catch (e) {
-      // connectToApiWithRetry builds a new RingApi for the next attempt:
-      // do not leave this one polling and holding its push connection
-      ringApi.disconnect()
-      throw e
-    }
+    this.connectionPromise = connectionPromise
+    await connectionPromise
   }
 
-  private async setUpAccessories(ringApi: RingApi) {
+  private async configureAccessories(ringApi: RingApi) {
     const { api, config } = this,
-      locations = await ringApi.getLocations(),
-      cachedAccessoryIds = Object.keys(this.homebridgeAccessories),
+      locations = await ringApi.getLocations()
+    if (!this.isConnectionActive(ringApi)) {
+      return
+    }
+
+    const cachedAccessoryIds = Object.keys(this.homebridgeAccessories),
+      accessoryCache = { ...this.homebridgeAccessories },
       platformAccessories: PlatformAccessory[] = [],
       externalAccessories: PlatformAccessory[] = [],
+      previouslyBridgedCameras: PlatformAccessory[] = [],
       activeAccessoryIds: string[] = []
 
     logInfo('Found the following locations:')
@@ -297,240 +437,267 @@ export class RingPlatform implements DynamicPlatformPlugin {
       logInfo(`  locationId: ${location.id} - ${location.name}`)
     })
 
-    await Promise.all(
+    const discoveredLocations = await Promise.all(
       locations.map(async (location) => {
-        const devices = await location.getDevices(),
-          { cameras, chimes, intercoms } = location,
-          allDevices = [...devices, ...cameras, ...chimes, ...intercoms],
-          securityPanel = devices.find(
-            (x) => x.deviceType === RingDeviceType.SecurityPanel,
-          ),
-          debugPrefix = debug ? 'TEST ' : '',
-          hapDevices = allDevices.map((device) => {
-            const isCamera = device instanceof RingCamera,
-              cameraIdDifferentiator = isCamera ? 'camera' : '', // this forces bridged cameras from old version of the plugin to be seen as "stale"
-              AccessoryClass = (
-                device instanceof RingCamera
-                  ? Camera
-                  : device instanceof RingChime
-                    ? Chime
-                    : device instanceof RingIntercom
-                      ? Intercom
-                      : getAccessoryClass(device)
-              ) as (new (...args: any[]) => BaseAccessory<any>) | null
-
-            return {
-              deviceType: device.deviceType as string,
-              device: device as any,
-              isCamera,
-              id: device.id.toString() + cameraIdDifferentiator,
-              name: device.name,
-              AccessoryClass,
-            }
-          }),
-          hideDeviceIds = config.hideDeviceIds || [],
-          onlyDeviceTypes = config.onlyDeviceTypes?.length
-            ? config.onlyDeviceTypes
-            : undefined
-
-        if (config.showPanicButtons && securityPanel) {
-          hapDevices.push({
-            deviceType: securityPanel.deviceType,
-            device: securityPanel,
-            isCamera: false,
-            id: securityPanel.id.toString() + 'panic',
-            name: 'Panic Buttons',
-            AccessoryClass: PanicButtons,
-          })
+        if (!this.isConnectionActive(ringApi)) {
+          return undefined
         }
-
-        if (
+        const devices = await location.getDevices()
+        if (!this.isConnectionActive(ringApi)) {
+          return undefined
+        }
+        const supportsLocationModes =
           config.locationModePollingSeconds &&
           (await location.supportsLocationModeSwitching())
-        ) {
-          hapDevices.push({
-            deviceType: 'location.mode',
-            device: location,
-            isCamera: false,
-            id: location.id + 'mode',
-            name: location.name + ' Mode',
-            AccessoryClass: LocationModeSwitch,
-          })
-        }
-
-        logInfo(
-          `Configuring ${cameras.length} cameras and ${hapDevices.length} devices for location "${location.name}" - locationId: ${location.id}`,
-        )
-        hapDevices.forEach(
-          ({ deviceType, device, isCamera, id, name, AccessoryClass }) => {
-            const uuid = hap.uuid.generate(debugPrefix + id),
-              displayName = debugPrefix + name
-
-            if (
-              !AccessoryClass ||
-              (config.hideLightGroups &&
-                deviceType === RingDeviceType.BeamsLightGroupSwitch) ||
-              hideDeviceIds.includes(uuid) ||
-              (onlyDeviceTypes && !onlyDeviceTypes.includes(deviceType))
-            ) {
-              if (!ignoreHiddenDeviceTypes.includes(deviceType)) {
-                logInfo(`Hidden accessory ${uuid} ${deviceType} ${displayName}`)
-              }
-              return
-            }
-
-            if (isCamera && this.homebridgeAccessories[uuid]) {
-              // Camera was previously bridged.  Remove it from the platform so that it can be added as an external accessory
-              this.log.warn(
-                `Camera ${displayName} was previously bridged. You will need to manually pair it as a new accessory.`,
-              )
-              this.api.unregisterPlatformAccessories(pluginName, platformName, [
-                this.homebridgeAccessories[uuid],
-              ])
-              delete this.homebridgeAccessories[uuid]
-            }
-
-            const createHomebridgeAccessory = () => {
-                const accessory = new api.platformAccessory(
-                  displayName,
-                  uuid,
-                  isCamera
-                    ? hap.Categories.CAMERA
-                    : hap.Categories.SECURITY_SYSTEM,
-                )
-
-                if (isCamera) {
-                  logInfo(
-                    `Configured camera ${uuid} ${deviceType} ${displayName}`,
-                  )
-                  externalAccessories.push(accessory)
-                } else {
-                  logInfo(
-                    `Adding new accessory ${uuid} ${deviceType} ${displayName}`,
-                  )
-                  platformAccessories.push(accessory)
-                }
-
-                return accessory
-              },
-              homebridgeAccessory =
-                this.homebridgeAccessories[uuid] || createHomebridgeAccessory(),
-              accessory = new AccessoryClass(
-                device as any,
-                homebridgeAccessory,
-                config,
-              )
-            accessory.initBase()
-
-            this.homebridgeAccessories[uuid] = homebridgeAccessory
-            activeAccessoryIds.push(uuid)
-          },
-        )
-
-        // ── Ring Intercom audio ───────────────────────────────────────────────
-        // Published as a separate EXTERNAL accessory, leaving the existing intercom
-        // accessory untouched: HomeKit requires cameras to be unbridged, and
-        // converting the current accessory would force a re-pair and lose its
-        // automations. This way the familiar intercom stays as it is and the audio
-        // is added alongside it.
-        if (config.enableIntercomAudio && intercoms.length) {
-          intercoms.forEach((intercom) => {
-            const audioUuid = hap.uuid.generate(
-                debugPrefix + 'intercom-audio-' + intercom.id,
-              ),
-              audioName = debugPrefix + intercom.name + ' Audio'
-
-            if (activeAccessoryIds.includes(audioUuid)) {
-              return
-            }
-
-            try {
-              const audioAccessory =
-                  this.homebridgeAccessories[audioUuid] ||
-                  new api.platformAccessory(
-                    audioName,
-                    audioUuid,
-                    hap.Categories.CAMERA,
-                  ),
-                intercomCamera = new IntercomCamera(
-                  intercom,
-                  ringApi.restClient,
-                  config.ffmpegPath,
-                  config.intercomSpeakerGainDb,
-                  config.intercomMicGainDb,
-                ),
-                cameraSource = new IntercomCameraSource(intercomCamera)
-
-              audioAccessory.configureController(cameraSource.controller)
-              brandAccessory(
-                audioAccessory,
-                'Portal Intercom Audio',
-                mruwzumSerial('PTA', intercom.data.device_id),
-              )
-
-              // Without the Microphone and Speaker services, HomeKit does NOT draw
-              // the microphone button: negotiating two-way audio on the
-              // CameraController is not enough.
-              //
-              // configureController usually creates both itself, so only add what is
-              // actually missing, and only attach a Mute handler to a service we
-              // created. Attaching one to the controller's own service makes HAP warn
-              // "Ignoring on('get') handler as onGet handler was defined instead" and
-              // overrides handling that already works.
-              const { Characteristic, Service } = hap
-              for (const svcType of [Service.Microphone, Service.Speaker]) {
-                if (audioAccessory.getService(svcType)) {
-                  continue
-                }
-                audioAccessory
-                  .addService(svcType, intercom.name)
-                  .getCharacteristic(Characteristic.Mute)
-                  .onGet(() => false)
-              }
-
-              // Doorbell on the audio accessory itself: that way, when someone
-              // rings, the notification leads straight to this stream instead of
-              // leaving the audio on a separate accessory the user has to go find.
-              // The regular intercom accessory has a Doorbell too, so this means two
-              // notifications per ding -- hideIntercomAudioDoorbell drops this one.
-              if (!config.hideIntercomAudioDoorbell) {
-                const doorbellSvc =
-                  audioAccessory.getService(Service.Doorbell) ||
-                  audioAccessory.addService(Service.Doorbell, intercom.name)
-                doorbellSvc
-                  .getCharacteristic(Characteristic.ProgrammableSwitchEvent)
-                  .setProps({
-                    maxValue:
-                      Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS,
-                  })
-                intercom.onDing.subscribe(() => {
-                  doorbellSvc
-                    .getCharacteristic(Characteristic.ProgrammableSwitchEvent)
-                    .updateValue(
-                      Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS,
-                    )
-                })
-              }
-
-              if (!this.homebridgeAccessories[audioUuid]) {
-                externalAccessories.push(audioAccessory)
-                logInfo(`Configured intercom audio ${audioUuid} ${audioName}`)
-              }
-              this.homebridgeAccessories[audioUuid] = audioAccessory
-              activeAccessoryIds.push(audioUuid)
-            } catch (e) {
-              // A failure here must not take the rest of the plugin down: the
-              // regular intercom (unlock, ding) has to keep working.
-              logError(
-                `Failed to configure audio for ${intercom.name}: ${
-                  (e as Error).message
-                }`,
-              )
-            }
-          })
-        }
+        return { location, devices, supportsLocationModes }
       }),
     )
+
+    if (!this.isConnectionActive(ringApi)) {
+      return
+    }
+
+    discoveredLocations.forEach((discovered) => {
+      if (!discovered) {
+        return
+      }
+      const { location, devices, supportsLocationModes } = discovered,
+        { cameras, chimes, intercoms } = location,
+        allDevices = [...devices, ...cameras, ...chimes, ...intercoms],
+        securityPanel = devices.find(
+          (x) => x.deviceType === RingDeviceType.SecurityPanel,
+        ),
+        debugPrefix = debug ? 'TEST ' : '',
+        hapDevices = allDevices.map((device) => {
+          const isCamera = device instanceof RingCamera,
+            cameraIdDifferentiator = isCamera ? 'camera' : '', // this forces bridged cameras from old version of the plugin to be seen as "stale"
+            AccessoryClass = (
+              device instanceof RingCamera
+                ? Camera
+                : device instanceof RingChime
+                  ? Chime
+                  : device instanceof RingIntercom
+                    ? Intercom
+                    : getAccessoryClass(device)
+            ) as (new (...args: any[]) => BaseAccessory<any>) | null
+
+          return {
+            deviceType: device.deviceType as string,
+            device: device as any,
+            isCamera,
+            id: device.id.toString() + cameraIdDifferentiator,
+            name: device.name,
+            AccessoryClass,
+          }
+        }),
+        hideDeviceIds = config.hideDeviceIds || [],
+        onlyDeviceTypes = config.onlyDeviceTypes?.length
+          ? config.onlyDeviceTypes
+          : undefined
+
+      if (config.showPanicButtons && securityPanel) {
+        hapDevices.push({
+          deviceType: securityPanel.deviceType,
+          device: securityPanel,
+          isCamera: false,
+          id: securityPanel.id.toString() + 'panic',
+          name: 'Panic Buttons',
+          AccessoryClass: PanicButtons,
+        })
+      }
+
+      if (supportsLocationModes) {
+        hapDevices.push({
+          deviceType: 'location.mode',
+          device: location,
+          isCamera: false,
+          id: location.id + 'mode',
+          name: location.name + ' Mode',
+          AccessoryClass: LocationModeSwitch,
+        })
+      }
+
+      logInfo(
+        `Configuring ${cameras.length} cameras and ${hapDevices.length} devices for location "${location.name}" - locationId: ${location.id}`,
+      )
+      hapDevices.forEach(
+        ({ deviceType, device, isCamera, id, name, AccessoryClass }) => {
+          const uuid = hap.uuid.generate(debugPrefix + id),
+            displayName = debugPrefix + name
+
+          if (
+            !AccessoryClass ||
+            (config.hideLightGroups &&
+              deviceType === RingDeviceType.BeamsLightGroupSwitch) ||
+            hideDeviceIds.includes(uuid) ||
+            (onlyDeviceTypes && !onlyDeviceTypes.includes(deviceType))
+          ) {
+            if (!ignoreHiddenDeviceTypes.includes(deviceType)) {
+              logInfo(`Hidden accessory ${uuid} ${deviceType} ${displayName}`)
+            }
+            return
+          }
+
+          if (isCamera && accessoryCache[uuid]) {
+            // Camera was previously bridged.  Remove it from the platform so that it can be added as an external accessory
+            this.log.warn(
+              `Camera ${displayName} was previously bridged. You will need to manually pair it as a new accessory.`,
+            )
+            previouslyBridgedCameras.push(accessoryCache[uuid])
+            delete accessoryCache[uuid]
+          }
+
+          const createHomebridgeAccessory = () => {
+              const accessory = new api.platformAccessory(
+                displayName,
+                uuid,
+                isCamera
+                  ? hap.Categories.CAMERA
+                  : hap.Categories.SECURITY_SYSTEM,
+              )
+
+              if (isCamera) {
+                logInfo(
+                  `Configured camera ${uuid} ${deviceType} ${displayName}`,
+                )
+                externalAccessories.push(accessory)
+              } else {
+                logInfo(
+                  `Adding new accessory ${uuid} ${deviceType} ${displayName}`,
+                )
+                platformAccessories.push(accessory)
+              }
+
+              return accessory
+            },
+            homebridgeAccessory =
+              accessoryCache[uuid] || createHomebridgeAccessory(),
+            accessory = new AccessoryClass(
+              device as any,
+              homebridgeAccessory,
+              config,
+            )
+          accessory.initBase()
+
+          accessoryCache[uuid] = homebridgeAccessory
+          activeAccessoryIds.push(uuid)
+        },
+      )
+
+      // ── Ring Intercom audio ───────────────────────────────────────────────
+      // Published as a separate EXTERNAL accessory, leaving the existing intercom
+      // accessory untouched: HomeKit requires cameras to be unbridged, and
+      // converting the current accessory would force a re-pair and lose its
+      // automations. This way the familiar intercom stays as it is and the audio
+      // is added alongside it.
+      if (config.enableIntercomAudio && intercoms.length) {
+        intercoms.forEach((intercom) => {
+          const audioUuid = hap.uuid.generate(
+              debugPrefix + 'intercom-audio-' + intercom.id,
+            ),
+            audioName = debugPrefix + intercom.name + ' Audio'
+
+          if (activeAccessoryIds.includes(audioUuid)) {
+            return
+          }
+
+          try {
+            const audioAccessory =
+                accessoryCache[audioUuid] ||
+                new api.platformAccessory(
+                  audioName,
+                  audioUuid,
+                  hap.Categories.CAMERA,
+                ),
+              intercomCamera = new IntercomCamera(
+                intercom,
+                ringApi.restClient,
+                config.ffmpegPath,
+                config.intercomSpeakerGainDb,
+                config.intercomMicGainDb,
+              ),
+              cameraSource = new IntercomCameraSource(intercomCamera)
+
+            audioAccessory.configureController(cameraSource.controller)
+            brandAccessory(
+              audioAccessory,
+              'Portal Intercom Audio',
+              mruwzumSerial('PTA', intercom.data.device_id),
+            )
+
+            // Without the Microphone and Speaker services, HomeKit does NOT draw
+            // the microphone button: negotiating two-way audio on the
+            // CameraController is not enough.
+            //
+            // configureController usually creates both itself, so only add what is
+            // actually missing, and only attach a Mute handler to a service we
+            // created. Attaching one to the controller's own service makes HAP warn
+            // "Ignoring on('get') handler as onGet handler was defined instead" and
+            // overrides handling that already works.
+            const { Characteristic, Service } = hap
+            for (const svcType of [Service.Microphone, Service.Speaker]) {
+              if (audioAccessory.getService(svcType)) {
+                continue
+              }
+              audioAccessory
+                .addService(svcType, intercom.name)
+                .getCharacteristic(Characteristic.Mute)
+                .onGet(() => false)
+            }
+
+            // Doorbell on the audio accessory itself: that way, when someone
+            // rings, the notification leads straight to this stream instead of
+            // leaving the audio on a separate accessory the user has to go find.
+            // The regular intercom accessory has a Doorbell too, so this means two
+            // notifications per ding -- hideIntercomAudioDoorbell drops this one.
+            if (!config.hideIntercomAudioDoorbell) {
+              const doorbellSvc =
+                audioAccessory.getService(Service.Doorbell) ||
+                audioAccessory.addService(Service.Doorbell, intercom.name)
+              doorbellSvc
+                .getCharacteristic(Characteristic.ProgrammableSwitchEvent)
+                .setProps({
+                  maxValue: Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS,
+                })
+              intercom.onDing.subscribe(() => {
+                doorbellSvc
+                  .getCharacteristic(Characteristic.ProgrammableSwitchEvent)
+                  .updateValue(
+                    Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS,
+                  )
+              })
+            }
+
+            if (!accessoryCache[audioUuid]) {
+              externalAccessories.push(audioAccessory)
+              logInfo(`Configured intercom audio ${audioUuid} ${audioName}`)
+            }
+            accessoryCache[audioUuid] = audioAccessory
+            activeAccessoryIds.push(audioUuid)
+          } catch (e) {
+            // A failure here must not take the rest of the plugin down: the
+            // regular intercom (unlock, ding) has to keep working.
+            logError(
+              `Failed to configure audio for ${intercom.name}: ${
+                (e as Error).message
+              }`,
+            )
+          }
+        })
+      }
+    })
+
+    if (!this.isConnectionActive(ringApi)) {
+      return
+    }
+
+    if (previouslyBridgedCameras.length) {
+      api.unregisterPlatformAccessories(
+        pluginName,
+        platformName,
+        previouslyBridgedCameras,
+      )
+    }
 
     if (platformAccessories.length) {
       api.registerPlatformAccessories(
@@ -544,9 +711,16 @@ export class RingPlatform implements DynamicPlatformPlugin {
       api.publishExternalAccessories(pluginName, externalAccessories)
     }
 
-    const staleAccessories = cachedAccessoryIds
-      .filter((cachedId) => !activeAccessoryIds.includes(cachedId))
-      .map((id) => this.homebridgeAccessories[id])
+    const previouslyBridgedCameraIds = new Set(
+        previouslyBridgedCameras.map(({ UUID }) => UUID),
+      ),
+      staleAccessories = cachedAccessoryIds
+        .filter(
+          (cachedId) =>
+            !activeAccessoryIds.includes(cachedId) &&
+            !previouslyBridgedCameraIds.has(cachedId),
+        )
+        .map((id) => this.homebridgeAccessories[id])
 
     staleAccessories.forEach((staleAccessory) => {
       logInfo(
@@ -561,5 +735,15 @@ export class RingPlatform implements DynamicPlatformPlugin {
         staleAccessories,
       )
     }
+
+    cachedAccessoryIds.forEach((cachedId) => {
+      if (!activeAccessoryIds.includes(cachedId)) {
+        delete this.homebridgeAccessories[cachedId]
+      }
+    })
+    activeAccessoryIds.forEach((activeAccessoryId) => {
+      this.homebridgeAccessories[activeAccessoryId] =
+        accessoryCache[activeAccessoryId]
+    })
   }
 }

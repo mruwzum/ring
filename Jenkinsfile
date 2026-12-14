@@ -17,19 +17,10 @@
 // It sends ONE Telegram note per new upstream version (the last notified version is kept
 // in /var/tmp/ring-fork-beta-notified).
 //
-// NEXT STEP when 15.0.0 stable lands, in this order:
-//   1. `git revert 4fc354a` on main. That commit reverted "Merge upstream/main ... adapt CI
-//      to pnpm" (6d9e1ca), so git thinks upstream is already merged: without reverting the
-//      revert, `git merge upstream/main` would bring only the commits after 152ea68 and leave
-//      the pnpm move and the rest of 15.x undone, i.e. an inconsistent tree.
-//   2. Then merge upstream (or the `upstream-15-beta` branch, see below).
-//
-// Upstream moved from npm to pnpm (dgreif/ring#1900,
-// pnpm-lock.yaml, no package-lock.json). This Jenkinsfile still uses npm, so the merge
-// would conflict and the build could not install. Branch `upstream-15-beta` of the fork
-// holds the merge plus a pnpm-adapted Jenkinsfile. Until main has pnpm-lock.yaml, the
-// sync stage fails early with an explicit message instead of a confusing merge conflict.
-// To move on: merge `upstream-15-beta` into main (refresh it against upstream first).
+// 15.0.0 stable (14 Dec 2026): the pnpm move is done on main (revert of 4fc354a plus merge of
+// upstream 15.0.0, version 15.0.0-intercom.1). Upstream uses pnpm (dgreif/ring#1900,
+// pnpm-lock.yaml, no package-lock.json) and so does this Jenkinsfile. The exit 4 guard in
+// the sync stage is kept: it only fires if main ever loses pnpm-lock.yaml.
 
 pipeline {
     agent { label 'rpi' }
