@@ -9,6 +9,7 @@
       "outputs": []
     },
     "test": {
+      "dependsOn": ["^build"],
       "env": ["CI_NODE_VERSION"],
       "outputs": []
     },
