@@ -155,9 +155,12 @@ pipeline {
                     def deployedSha = fileExists(marker) ? readFile(marker).trim() : ''
                     // Same content as what is deployed counts as deployed: a revert or a
                     // no-op merge changes the SHA but not the tree, and must not restart Homebridge.
+                    // Files that never reach the plugin do not count either: on 28 Dec 2026 a one-line
+                    // turbo.json commit redeployed and restarted Homebridge. An unknown SHA makes
+                    // git diff exit 128, which is not 0, so in doubt it deploys.
                     def sameTree = false
                     if (deployedSha) {
-                        sameTree = sh(returnStatus: true, script: '[ "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$(cat /var/tmp/ring-fork-deployed-sha)^{tree}" 2>/dev/null)" ]') == 0
+                        sameTree = sh(returnStatus: true, script: 'git diff --quiet "$(cat /var/tmp/ring-fork-deployed-sha)" HEAD -- . ":(exclude)Jenkinsfile" ":(exclude)turbo.json" ":(exclude).github" ":(exclude).changeset" ":(exclude)*.md" ":(exclude)packages/*/test"') == 0
                     }
                     env.NEEDS_DEPLOY = (headSha == deployedSha || sameTree) ? 'false' : 'true'
                     echo "HEAD ${headSha} vs last deployed ${deployedSha ?: '(none)'} -> NEEDS_DEPLOY=${env.NEEDS_DEPLOY}"
@@ -307,6 +310,12 @@ pipeline {
                 def msg = "${head} Build, tests y lint en verde. ${raspi}"
                 if (log) { msg += "\n\n${log}" }
                 telegram(msg)
+            }
+        }
+        aborted {
+            // The 60 min timeout ends as ABORTED, not FAILURE: without this nobody was told.
+            script {
+                telegram("Ring: la pipeline semanal se ha cortado (tope de 60 min o parada a mano) en la fase '${env.CURRENT_STAGE ?: '?'}'. Si estaba desplegando, hay que mirar Homebridge. Consola: http://192.168.1.240:9123/job/${env.JOB_NAME}/${env.BUILD_NUMBER}/console")
             }
         }
         failure {
