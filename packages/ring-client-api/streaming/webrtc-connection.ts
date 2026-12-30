@@ -230,13 +230,14 @@ export class WebrtcConnection extends Subscribed {
         this.callEnded()
         return
       case 'camera_started':
+      case 'camera_options':
       case 'stream_info':
         // ignore these messages as we don't use them
         return
     }
 
-    logError('UNKNOWN MESSAGE')
-    logError(message)
+    // never dump the whole message: its body carries the live session_id (a JWT)
+    logError(`UNKNOWN MESSAGE: ${(message as { method?: string }).method}`)
   }
 
   private sendSessionMessage(method: string, body: Record<any, any> = {}) {

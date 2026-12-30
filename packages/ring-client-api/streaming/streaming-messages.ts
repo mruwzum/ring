@@ -52,6 +52,11 @@ interface CameraStartedMessage {
   body: SessionBody
 }
 
+interface CameraOptionsMessage {
+  method: 'camera_options'
+  body: SessionBody
+}
+
 interface StreamInfoMessage {
   method: 'stream_info'
   body: SessionBody & {
@@ -88,4 +93,5 @@ export type IncomingMessage =
   | CloseMessage
   | NotificationMessage
   | CameraStartedMessage
+  | CameraOptionsMessage
   | StreamInfoMessage
